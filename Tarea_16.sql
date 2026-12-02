@@ -1,40 +1,16 @@
-WITH resumen_mensual AS (
-    SELECT 
-        account_id,
-        DATE_TRUNC('month', tx_timestamp) AS mes_observado,
-        SUM(amount) AS volumen_mensual,
-        COUNT(*) AS total_eventos_mes
-    FROM transactions
-    GROUP BY account_id, DATE_TRUNC('month', tx_timestamp)
+--Reference Solution
+WITH monthly AS (
+ SELECT account_id, date_trunc('month',tx_timestamp)::date AS month, SUM(amount) AS gross_volume
+ FROM core.transactions GROUP BY account_id, date_trunc('month',tx_timestamp)::date
+), compared AS (
+ SELECT *, LAG(month) OVER w AS previous_month,
+           LAG(gross_volume) OVER w AS previous_volume
+ FROM monthly WINDOW w AS (PARTITION BY account_id ORDER BY month)
 )
-SELECT 
-    account_id,
-    mes_observado,
-    volumen_mensual,
-    total_eventos_mes,
-    -- Mes observado previo dentro de la misma cuenta
-    LAG(mes_observado) OVER (
-        PARTITION BY account_id 
-        ORDER BY mes_observado ASC
-    ) AS mes_anterior_observado,
-    -- Volumen del mes observado previo
-    LAG(volumen_mensual) OVER (
-        PARTITION BY account_id 
-        ORDER BY mes_observado ASC
-    ) AS volumen_mes_anterior,
-    -- Diferencia absoluta frente al mes anterior observado
-    volumen_mensual - LAG(volumen_mensual) OVER (
-        PARTITION BY account_id 
-        ORDER BY mes_observado ASC
-    ) AS variacion_volumen
-FROM resumen_mensual
-ORDER BY account_id, mes_observado ASC;
--- Consulta de control: Conteo de grupos por mes calendario
-SELECT 
-    DATE_TRUNC('month', tx_timestamp) AS mes_observado,
-    COUNT(DISTINCT account_id) AS cuentas_con_actividad,
-    COUNT(*) AS eventos_totales_mes,
-    SUM(amount) AS volumen_total_mes
-FROM transactions
-GROUP BY DATE_TRUNC('month', tx_timestamp)
-ORDER BY mes_observado ASC;
+SELECT account_id, month, gross_volume, previous_month, previous_volume,
+       gross_volume - previous_volume AS observed_month_delta,
+       (previous_month = (month - INTERVAL '1 month')::date) AS consecutive_month
+FROM compared ORDER BY account_id, month;
+SELECT date_trunc('month',tx_timestamp)::date AS month,
+       COUNT(*) AS event_count,COUNT(DISTINCT account_id) AS account_month_groups
+FROM core.transactions GROUP BY 1 ORDER BY 1;
