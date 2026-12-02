@@ -1,13 +1,24 @@
-WITH RECURSIVE edges(origin, destination) AS (
-VALUES (1,2),(2,3),(3,1),(1,4)
-),route (node, depth) AS (
-SELECT 1, 0
-UNION ALL
-SELECT e.destination, r.depth + 1
-FROM edges e JOIN route r ON e.origin = r.node
-) CYCLE node SET is_cycle USING route
-SELECT node, depth, is_cycle, route
-FROM route
-ORDER BY depth, route;
+--Reference Solution
+-- Catálogo real: ningún nodo debería quedar marcado como ciclo.
 
-/* Explicación: La fila nodo = 1, profundidad = 3 cierra la ruta porque el recorrido regresa al nodo 1, que ya había visitado (1→2→3→1). CYCLE la marca como ciclo y no sigue avanzando, así que la consulta termina. El catálogo real no necesita alterarse porque el ciclo de prueba se crea aparte con VALUES, sin tocar los datos reales. Esto no representa una red de transferencias bancarias. */
+WITH RECURSIVE walk AS (
+ SELECT unit_id,parent_unit_id,unit_name,0 AS depth
+ FROM core.review_units WHERE unit_id=1
+ UNION ALL
+ SELECT u.unit_id,u.parent_unit_id,u.unit_name,w.depth+1
+ FROM core.review_units u JOIN walk w ON u.parent_unit_id=w.unit_id
+)
+CYCLE unit_id SET is_cycle USING path
+SELECT unit_id,unit_name,depth,is_cycle,path FROM walk ORDER BY depth,unit_id;
+
+-- Control positivo aislado; las aristas no se insertan en core.
+WITH RECURSIVE edges(parent_id,child_id) AS (
+ VALUES (1,2),(2,3),(3,1),(1,4)
+), walk(id,depth) AS (
+ SELECT 1,0
+ UNION ALL
+ SELECT e.child_id,w.depth+1
+ FROM edges e JOIN walk w ON e.parent_id=w.id
+)
+CYCLE id SET is_cycle USING path
+SELECT id,depth,is_cycle,path FROM walk ORDER BY depth,id;
