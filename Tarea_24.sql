@@ -1,53 +1,37 @@
--- Identificar el movimiento histórico
-SELECT transaction_id, amount, transaction_type, account_id
-FROM core.transactions
-WHERE transaction_id = '10000000-0000-0000-0000-000000000001';
+--Reference Solution
 
-CREATE OR REPLACE FUNCTION core.prevent_transaction_history_changes()
-RETURNS TRIGGER LANGUAGE plpgsql AS $$
+CREATE OR REPLACE FUNCTION core.fn_guard_transaction_mutation() RETURNS trigger
+LANGUAGE plpgsql AS $$
 BEGIN
-    RAISE EXCEPTION 'Historial inmutable: no se permite % sobre core.transactions. ID: %',
-        TG_OP, OLD.transaction_id;
-    RETURN OLD;
+ RAISE EXCEPTION 'transaction history is append only';
 END; $$;
-
-DROP TRIGGER IF EXISTS trg_prevent_transaction_history_changes
-ON core.transactions;
-
-CREATE TRIGGER trg_prevent_transaction_history_changes
+CREATE TRIGGER trg_guard_transaction_mutation
 BEFORE UPDATE OR DELETE ON core.transactions
-FOR EACH ROW
-EXECUTE FUNCTION core.prevent_transaction_history_changes();
+FOR EACH ROW EXECUTE FUNCTION core.fn_guard_transaction_mutation();
 
+-- Prueba aislada del comportamiento esperado.
 DO $$
 BEGIN
-    UPDATE core.transactions SET amount = 200
-    WHERE transaction_id = '10000000-0000-0000-0000-000000000001';
-EXCEPTION WHEN OTHERS THEN
-    RAISE NOTICE 'Rechazo de UPDATE: %', SQLERRM;
-END; $$;
--- Comprobar que la fila original permanece igual
-SELECT transaction_id, amount, transaction_type, account_id
+ BEGIN
+  UPDATE core.transactions SET amount=amount+1
+  WHERE transaction_id='10000000-0000-0000-0000-000000000001';
+  RAISE EXCEPTION 'UPDATE unexpectedly succeeded';
+ EXCEPTION WHEN OTHERS THEN
+  IF SQLERRM <> 'transaction history is append only' THEN RAISE; END IF;
+ END;
+ BEGIN
+  DELETE FROM core.transactions
+  WHERE transaction_id='10000000-0000-0000-0000-000000000001';
+  RAISE EXCEPTION 'DELETE unexpectedly succeeded';
+ EXCEPTION WHEN OTHERS THEN
+  IF SQLERRM <> 'transaction history is append only' THEN RAISE; END IF;
+ END;
+ ASSERT (SELECT amount=150 FROM core.transactions
+         WHERE transaction_id='10000000-0000-0000-0000-000000000001'), 'history changed';
+END $$;
+SELECT transaction_id,account_id,tx_type,amount
 FROM core.transactions
-WHERE transaction_id = '10000000-0000-0000-0000-000000000001';
--- Intentar eliminar y capturar el rechazo
-
-DO $$
-BEGIN
-    DELETE FROM core.transactions
-    WHERE transaction_id = '10000000-0000-0000-0000-000000000001';
-EXCEPTION WHEN OTHERS THEN
-    RAISE NOTICE 'Rechazo de DELETE: %', SQLERRM;
-END; $$;
-
--- Comprobar nuevamente la fila original
-SELECT transaction_id, amount, transaction_type, account_id
-FROM core.transactions
-WHERE transaction_id = '10000000-0000-0000-0000-000000000001';
-
--- Comprobar el evento de balance 
-SELECT event_id, event_type, payload, recorded_at
+WHERE transaction_id='10000000-0000-0000-0000-000000000001';
+SELECT event_id,event_type,recorded_at,payload
 FROM audit.universal_cdc_ledger
-WHERE source_table = 'core.accounts' AND event_type = 'BALANCE_UPDATED'
-ORDER BY event_id;
-
+WHERE event_type='BALANCE_UPDATED' ORDER BY event_id;
