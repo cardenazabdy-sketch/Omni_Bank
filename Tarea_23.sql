@@ -1,88 +1,39 @@
--- Procedimiento de retiro
-CREATE OR REPLACE PROCEDURE core.prc_record_withdrawal(p_account_id uuid, p_amount numeric)
+--Reference Solution
+
+CREATE OR REPLACE PROCEDURE core.prc_record_withdrawal(p_account_id uuid,p_amount numeric)
 LANGUAGE plpgsql AS $$
 BEGIN
-    IF p_amount IS NULL OR p_amount <= 0 THEN
-        RAISE EXCEPTION 'Importe positivo requerido';
-    END IF;
-
-    UPDATE core.accounts SET balance = balance - p_amount
-    WHERE account_id = p_account_id AND balance >= p_amount;
-
-    IF NOT FOUND THEN
-        RAISE EXCEPTION 'Fondos insuficientes';
-    END IF;
-
-    INSERT INTO core.transactions(account_id, tx_type, amount)
-    VALUES (p_account_id, 'WITHDRAWAL', p_amount);
+ IF p_amount IS NULL OR p_amount<=0 THEN RAISE EXCEPTION 'amount must be positive'; END IF;
+ UPDATE core.accounts SET balance=balance-p_amount,updated_at=CURRENT_TIMESTAMP
+ WHERE account_id=p_account_id AND is_active AND balance>=p_amount;
+ IF NOT FOUND THEN RAISE EXCEPTION 'account missing, inactive or insufficient funds'; END IF;
+ INSERT INTO core.transactions(account_id,tx_type,amount,description)
+ VALUES(p_account_id,'WITHDRAWAL',p_amount,'Retiro registrado por procedimiento');
 END; $$;
 
--- Antes de la prueba (balance 4950; anota los movimientos)
-SELECT a.balance,
-       COUNT(t.transaction_id) AS movimientos
-FROM core.accounts a
-LEFT JOIN core.transactions t ON t.account_id = a.account_id
-WHERE a.account_number = 'ACCT-1001'
-GROUP BY a.account_id, a.balance;
-
--- Retiro mayor al saldo (error esperado: Fondos insuficientes)
+-- Prueba aislada del comportamiento esperado.
 DO $$
-DECLARE v_id uuid;
+DECLARE before_balance numeric; after_balance numeric;
 BEGIN
-    SELECT account_id INTO v_id
-    FROM core.accounts
-    WHERE account_number = 'ACCT-1001';
-
-BEGIN
-    CALL core.prc_record_withdrawal(v_id, 10000);
-EXCEPTION
-    WHEN OTHERS THEN
-        RAISE NOTICE 'Retiro rechazado por fondos insuficientes';
-END;
-END; $$;
-
--- Después del rechazo (iguales al paso 2, sin evento nuevo)
-SELECT a.balance,
-       COUNT(t.transaction_id) AS movimientos
-FROM core.accounts a
-LEFT JOIN core.transactions t ON t.account_id = a.account_id
-WHERE a.account_number = 'ACCT-1001'
-GROUP BY a.account_id, a.balance;
-
-
--- Retiro válido en transacción reversible
+ SELECT balance INTO before_balance FROM core.accounts WHERE account_number='ACCT-1001';
+ BEGIN
+  CALL core.prc_record_withdrawal('aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa',100000);
+  RAISE EXCEPTION 'insufficient-funds call unexpectedly succeeded';
+ EXCEPTION WHEN OTHERS THEN
+  IF SQLERRM <> 'account missing, inactive or insufficient funds' THEN RAISE; END IF;
+ END;
+ SELECT balance INTO after_balance FROM core.accounts WHERE account_number='ACCT-1001';
+ ASSERT after_balance=before_balance, 'rejected withdrawal changed balance';
+END $$;
+SELECT balance AS before_trial FROM core.accounts WHERE account_number='ACCT-1001';
+SELECT COUNT(*) AS events_before_trial FROM core.transactions
+WHERE account_id='aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa';
 BEGIN;
-
-DO $$
-DECLARE v_id uuid;
-BEGIN
-    SELECT account_id INTO v_id
-    FROM core.accounts
-    WHERE account_number = 'ACCT-1001';
-
-    CALL core.prc_record_withdrawal(v_id, 50);
-END; $$;
-
--- Dentro de la transacción (balance 4900 y un movimiento más)
-SELECT a.balance,
-       COUNT(t.transaction_id) AS movimientos
-FROM core.accounts a
-LEFT JOIN core.transactions t ON t.account_id = a.account_id
-WHERE a.account_number = 'ACCT-1001'
-GROUP BY a.account_id, a.balance;
-
--- Movimiento registrado (WITHDRAWAL, 50)
-SELECT tx_type, amount
-FROM core.transactions
-WHERE account_id = (SELECT account_id FROM core.accounts WHERE account_number = 'ACCT-1001')
-  AND tx_type = 'WITHDRAWAL'
-  AND amount = 50;
+CALL core.prc_record_withdrawal('aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa',25);
+SELECT balance AS trial_balance FROM core.accounts WHERE account_number='ACCT-1001';
+SELECT COUNT(*) AS trial_events FROM core.transactions
+WHERE account_id='aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa';
 ROLLBACK;
-
--- Después del ROLLBACK (balance 4950 y los movimientos del paso 2)
-SELECT a.balance,
-       COUNT(t.transaction_id) AS movimientos
-FROM core.accounts a
-LEFT JOIN core.transactions t ON t.account_id = a.account_id
-WHERE a.account_number = 'ACCT-1001'
-GROUP BY a.account_id, a.balance;
+SELECT balance AS after_rollback FROM core.accounts WHERE account_number='ACCT-1001';
+SELECT COUNT(*) AS events_after_rollback FROM core.transactions
+WHERE account_id='aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa';
