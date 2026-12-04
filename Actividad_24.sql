@@ -1,79 +1,37 @@
+--Reference Solution
+
 CREATE SCHEMA IF NOT EXISTS audit;
-
 CREATE TABLE IF NOT EXISTS audit.universal_cdc_ledger (
-    event_id BIGSERIAL PRIMARY KEY,
-    source_table TEXT NOT NULL,
-    event_type TEXT NOT NULL,
-    record_id UUID NOT NULL,
-    payload JSONB NOT NULL,
-    recorded_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+ event_id bigserial PRIMARY KEY,
+ source_table text NOT NULL,
+ event_type text NOT NULL,
+ record_id uuid NOT NULL,
+ payload jsonb NOT NULL,
+ recorded_at timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
--- Balance inicial de ACCT-3001
-SELECT account_id, account_number, balance
-FROM core.accounts
-WHERE account_number = 'ACCT-3001';
-
--- Comprobar que todavía no exista un evento de balance
-SELECT *
-FROM audit.universal_cdc_ledger
-WHERE source_table = 'core.accounts'
-  AND event_type = 'BALANCE_UPDATED'
-  AND record_id = (
-      SELECT account_id
-      FROM core.accounts
-      WHERE account_number = 'ACCT-3001');
-
-CREATE OR REPLACE FUNCTION audit.log_balance_change()
-RETURNS TRIGGER LANGUAGE plpgsql AS $$
+CREATE OR REPLACE FUNCTION audit.fn_log_account_balance() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
 BEGIN
-    INSERT INTO audit.universal_cdc_ledger  (source_table, event_type, record_id, payload )
-    VALUES (  'core.accounts', 'BALANCE_UPDATED',  NEW.account_id,jsonb_build_object( 'old_balance', OLD.balance, 'new_balance', NEW.balance ) );
-    RETURN NEW;
+ IF NEW.balance IS DISTINCT FROM OLD.balance THEN
+   INSERT INTO audit.universal_cdc_ledger(source_table,event_type,record_id,payload)
+   VALUES('core.accounts','BALANCE_UPDATED',NEW.account_id,
+          jsonb_build_object('old_balance',OLD.balance,'new_balance',NEW.balance));
+ END IF;
+ RETURN NEW;
 END; $$;
-
-CREATE TRIGGER trg_audit_balance_change
-AFTER UPDATE OF balance ON core.accounts
-FOR EACH ROW
-WHEN (OLD.balance IS DISTINCT FROM NEW.balance)
-EXECUTE FUNCTION audit.log_balance_change();
-
--- Actualizar el balance de ACCT-3001 una sola vez
-UPDATE core.accounts SET balance = 1
-WHERE account_number = 'ACCT-3001' AND balance = 0;
-
--- Comprobar el balance actualizado
-SELECT account_number, balance
-FROM core.accounts
-WHERE account_number = 'ACCT-3001';
-
--- Consultar el evento registrado en el ledger
-SELECT event_id,source_table,event_typerecord_id, payload,
-    payload ->> 'old_balance' AS old_balance,
-    payload ->> 'new_balance' AS new_balance, recorded_at
+CREATE TRIGGER trg_log_account_balance AFTER UPDATE OF balance ON core.accounts
+FOR EACH ROW EXECUTE FUNCTION audit.fn_log_account_balance();
+SELECT a.account_number,a.balance AS before_balance,
+       (SELECT COUNT(*) FROM audit.universal_cdc_ledger l
+        WHERE l.record_id=a.account_id AND l.event_type='BALANCE_UPDATED') AS before_events
+FROM core.accounts a WHERE a.account_number='ACCT-3001';
+-- Ajuste reproducible que deja un evento para la búsqueda del día 26.
+UPDATE core.accounts SET balance=balance+1,updated_at=CURRENT_TIMESTAMP
+WHERE account_number='ACCT-3001' AND balance=0;
+SELECT event_id,event_type,record_id,payload,recorded_at
 FROM audit.universal_cdc_ledger
-WHERE source_table = 'core.accounts' AND event_type = 'BALANCE_UPDATED'
-  AND record_id = (
-      SELECT account_id
-      FROM core.accounts
-      WHERE account_number = 'ACCT-3001') 
-      ORDER BY event_id;
-
--- Comprobar que asignar el mismo balance no genere otro evento
-UPDATE core.accounts SET balance = 1
-WHERE account_number = 'ACCT-3001' AND balance = 1;
-
--- Verificar que solamente exista un evento
-SELECT
-    COUNT(*) AS eventos_balance
-FROM audit.universal_cdc_ledger
-WHERE source_table = 'core.accounts'
-  AND event_type = 'BALANCE_UPDATED'
-  AND record_id = (
-      SELECT account_id
-      FROM core.accounts
-      WHERE account_number = 'ACCT-3001');
-
--- Comprobar el estado final de la cuenta
-SELECT account_number, balance
-FROM core.accounts
-WHERE account_number = 'ACCT-3001';
+WHERE event_type='BALANCE_UPDATED' ORDER BY event_id;
+-- Una asignación sin cambio no debe generar otro evento.
+UPDATE core.accounts SET balance=balance WHERE account_number='ACCT-3001';
+SELECT COUNT(*) AS balance_events_after_noop
+FROM audit.universal_cdc_ledger WHERE event_type='BALANCE_UPDATED';
